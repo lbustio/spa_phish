@@ -127,6 +127,12 @@ This stage reads the structured CSV created by `main.py process` and generates t
 
 If you already have a structured SpaPhish CSV from a previous run, you can point `--csv` to that file instead.
 
+Notes on reading the published CSV:
+
+* The field separator is detected from the header: the Mendeley Data v5 CSV is comma-separated, while releases v1-v4 were semicolon-separated.
+* The `date` column of the published CSV uses the `dd/mm/yyyy` format and is parsed day-first. ISO 8601 dates, as written by `main.py process`, are also accepted.
+* Empty `subject` or `body` cells count as length 0 in the length statistics.
+
 ### 5. Build report artifacts
 
 ```bash
@@ -204,6 +210,12 @@ Key tables include:
 * `missingness_summary.csv`
 * `label_distribution.csv`
 * `baseline_metrics.csv`
+
+Tables reported in the Data in Brief article (DOI `10.1016/j.dib.2026.112890`):
+
+* `paper_table2_annual_distribution.csv`: Table 2, emails per year and class
+* `paper_table3_consensus_positive.csv`: Table 3, emails with a positive consensus label per persuasion principle
+* `paper_table4_interannotator_agreement.csv`: Table 4, Krippendorff's alpha (nominal) and pairwise Cohen's kappa
 
 Key figures include:
 

@@ -43,6 +43,7 @@ from sklearn.metrics import (
     roc_auc_score,
     confusion_matrix,
     roc_curve,
+    cohen_kappa_score,
 )
 
 import re
@@ -144,6 +145,10 @@ OUTPUT_DESCRIPTIONS = {
     "pop_label_association_tests": "Non-parametric tests (Mann-Whitney/Kruskal) for PoP intensity vs Label",
     # PoP justifications
     "pop_justifications_overview": "Coverage and basic length stats of textual justifications (justif_*)",
+    # Tables reported in the Data in Brief article (DOI 10.1016/j.dib.2026.112890)
+    "paper_table2_annual_distribution": "Article Table 2: annual distribution of emails by class (dd/mm/yyyy dates)",
+    "paper_table3_consensus_positive": "Article Table 3: emails with positive consensus label per persuasion principle",
+    "paper_table4_interannotator_agreement": "Article Table 4: Krippendorff's alpha (nominal) and pairwise Cohen's kappa per principle",
     # Label sanity
     "label_sanity_check": "Structural sanity-check statistics by label",
     "label_sanity_anomalies": "List of structurally suspicious label assignments",
@@ -252,6 +257,21 @@ def _build_label_semantic_mapping(label_series: pd.Series) -> dict:
         if raw not in mapping:
             mapping[raw] = sm
     return mapping
+
+
+def _value_counts_deterministic(series: pd.Series, dropna: bool = True) -> pd.Series:
+    """
+    value_counts() sorted by count (descending) and then by value (ascending).
+
+    Tied counts are ordered by value so that tables (and "top value"
+    columns) are identical across pandas versions.
+    """
+    vc = series.value_counts(dropna=dropna)
+    order = sorted(
+        range(len(vc)),
+        key=lambda i: (-int(vc.iloc[i]), str(vc.index[i])),
+    )
+    return vc.iloc[order]
 
 
 def resolve_principle_column(df: pd.DataFrame, principle: str) -> str | None:
@@ -664,13 +684,42 @@ def generate_data_summary_figure(df: pd.DataFrame, figs_dir: Path):
     save_figure(fig, figs_dir, "data_summary_overview")
 
 
+def _detect_csv_separator(input_path: Path) -> str:
+    """
+    Detect the field separator of a SpaPhish CSV from its header line.
+
+    Mendeley Data v5 of SpaPhish is comma-separated, whereas earlier releases
+    (v1-v4) were semicolon-separated. The header contains only column names
+    (no quoted text), so counting both candidates on the first line is
+    unambiguous.
+    """
+    with open(input_path, "r", encoding="utf-8-sig", newline="") as fh:
+        header = fh.readline()
+    n_comma = header.count(",")
+    n_semicolon = header.count(";")
+    if n_comma == 0 and n_semicolon == 0:
+        raise ValueError(
+            f"Could not detect the CSV separator of {input_path}: "
+            "the header contains neither ',' nor ';'."
+        )
+    return ";" if n_semicolon > n_comma else ","
+
+
 def load_dataset(input_path: Path) -> pd.DataFrame:
-    """Load dataset from Excel or CSV depending on file extension."""
+    """
+    Load dataset from Excel or CSV depending on file extension.
+
+    For CSV input the separator is detected from the header (',' for the
+    Mendeley Data v5 release, ';' for v1-v4) and the file is read as UTF-8
+    (a leading BOM, if present, is removed).
+    """
     suffix = input_path.suffix.lower()
     if suffix in [".xlsx", ".xls"]:
         df = pd.read_excel(input_path)
     elif suffix in [".csv", ".txt"]:
-        df = pd.read_csv(input_path)
+        sep = _detect_csv_separator(input_path)
+        df = pd.read_csv(input_path, sep=sep, encoding="utf-8-sig")
+        print(f"[INFO] CSV separator detected: {sep!r}")
     else:
         raise ValueError(f"Unsupported file extension: {suffix}")
     return df
@@ -789,8 +838,10 @@ def _safe_numeric_series(df: pd.DataFrame, col: str) -> pd.Series:
 def _add_length_features(df: pd.DataFrame) -> pd.DataFrame:
     """Add character and word length features for subject and body."""
     df = df.copy()
-    df["subject_str"] = df["subject"].astype(str)
-    df["body_str"] = df["body"].astype(str)
+    # Empty cells are treated as empty strings (length 0), which keeps the
+    # length statistics identical across pandas versions.
+    df["subject_str"] = df["subject"].fillna("").astype(str)
+    df["body_str"] = df["body"].fillna("").astype(str)
 
     df["subject_char_len"] = df["subject_str"].str.len()
     df["body_char_len"] = df["body_str"].str.len()
@@ -802,12 +853,36 @@ def _add_length_features(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def _parse_dates(df: pd.DataFrame) -> pd.DataFrame:
-    """Parse 'date' column to datetime, if present."""
+    """
+    Parse the 'date' column to datetime, if present.
+
+    Two explicit formats are accepted, so no value is ever guessed:
+      - 'dd/mm/yyyy' (day first), as stored in the published SpaPhish CSV.
+      - ISO 8601 ('yyyy-mm-dd...'), as written by the processing stage
+        (main.py process). Only the calendar date (first 10 characters, in
+        the sender's local time) is used.
+    Any other value becomes NaT.
+    """
     df = df.copy()
-    if "date" in df.columns:
-        df["date_parsed"] = pd.to_datetime(df["date"], errors="coerce")
-    else:
+    if "date" not in df.columns:
         df["date_parsed"] = pd.NaT
+        return df
+
+    raw = df["date"].astype("string").str.strip()
+    parsed = pd.to_datetime(raw, format="%d/%m/%Y", errors="coerce")
+
+    iso_mask = parsed.isna() & raw.str.match(r"^\d{4}-\d{2}-\d{2}", na=False)
+    if iso_mask.any():
+        parsed.loc[iso_mask] = pd.to_datetime(
+            raw[iso_mask].str.slice(0, 10), format="%Y-%m-%d", errors="coerce"
+        )
+
+    n_nonempty = int((raw.fillna("") != "").sum())
+    n_unparsed = n_nonempty - int(parsed.notna().sum())
+    if n_unparsed > 0:
+        print(f"[WARN] {n_unparsed} non-empty 'date' values could not be parsed.")
+
+    df["date_parsed"] = parsed.astype("datetime64[ns]")
     return df
 
 
@@ -1303,7 +1378,7 @@ def analyze_attachments(df: pd.DataFrame, tables_dir: Path, figs_dir: Path):
                         all_exts.append(t)
 
         if all_exts:
-            vc = pd.Series(all_exts).value_counts()
+            vc = _value_counts_deterministic(pd.Series(all_exts))
             total = vc.sum()
             ext_df = pd.DataFrame(
                 {
@@ -1755,6 +1830,183 @@ def analyze_pop_descriptive_and_reliability(
         save_figure(fig, figs_dir, "pop_icc_by_principle")
 
 
+# =============================================================================
+# Tables reported in the Data in Brief article
+# =============================================================================
+PRINCIPLE_DISPLAY_NAMES = {
+    "authority": "Authority",
+    "social_proof": "Social Proof",
+    "liking_similarity_deception": "Liking / Similarity / Deception",
+    "commitment_integrity_reciprocation": "Commitment / Integrity / Reciprocation",
+    "distraction": "Distraction",
+}
+
+
+def krippendorff_alpha_nominal(units: np.ndarray) -> float:
+    """
+    Krippendorff's alpha for nominal data.
+
+    `units` is a 2D array (items x coders); NaN marks a missing rating.
+    Items with fewer than two ratings are not pairable and are ignored.
+    Implemented from the coincidence-matrix definition (Krippendorff, 2011).
+    """
+    units = np.asarray(units, dtype=float)
+    values = np.unique(units[~np.isnan(units)])
+    if values.size < 2:
+        return float("nan")
+    index = {v: i for i, v in enumerate(values)}
+    coincidence = np.zeros((values.size, values.size), dtype=float)
+
+    for row in units:
+        ratings = row[~np.isnan(row)]
+        m = ratings.size
+        if m < 2:
+            continue
+        for i in range(m):
+            for j in range(m):
+                if i != j:
+                    coincidence[index[ratings[i]], index[ratings[j]]] += 1.0 / (m - 1)
+
+    n_c = coincidence.sum(axis=1)
+    n = n_c.sum()
+    if n <= 1:
+        return float("nan")
+    observed = coincidence.sum() - np.trace(coincidence)
+    expected = (n_c.sum() ** 2 - np.sum(n_c**2)) / (n - 1)
+    if expected == 0:
+        return float("nan")
+    return float(1.0 - observed / expected)
+
+
+def analyze_paper_tables(df: pd.DataFrame, tables_dir: Path):
+    """
+    Reproduce Tables 2, 3 and 4 of the SpaPhish Data in Brief article.
+
+    - Table 2: emails per year and class, from the 'date' column parsed as
+      dd/mm/yyyy (see _parse_dates); records without a date are reported in a
+      separate 'No date' row and excluded from the yearly rows.
+    - Table 3: number and percentage (over all records) of emails whose
+      consensus label (columns without the _A/_B/_C suffix) equals 1.
+    - Table 4: Krippendorff's alpha (nominal) over the three annotators and
+      Cohen's kappa for each annotator pair, computed from the individual
+      annotations (*_A, *_B, *_C), plus the mean of the three kappas.
+
+    Outputs:
+      - paper_table2_annual_distribution.csv
+      - paper_table3_consensus_positive.csv
+      - paper_table4_interannotator_agreement.csv
+    """
+    n_total = len(df)
+
+    # ---------------- Table 2 ----------------
+    if "Label" in df.columns:
+        label_sem = _normalize_label_semantic_series(df["Label"])
+        years = _parse_dates(df)["date_parsed"].dt.year
+        rows = []
+        for year in sorted(years.dropna().unique()):
+            mask = years == year
+            legit = int((label_sem[mask] == "legitimate").sum())
+            phish = int((label_sem[mask] == "phishing").sum())
+            total = int(mask.sum())
+            rows.append(
+                {
+                    "year": str(int(year)),
+                    "legitimate": legit,
+                    "phishing": phish,
+                    "total": total,
+                    "pct_phishing": round(100.0 * phish / total, 1) if total else np.nan,
+                }
+            )
+        no_date = years.isna()
+        rows.append(
+            {
+                "year": "No date",
+                "legitimate": int((label_sem[no_date] == "legitimate").sum()),
+                "phishing": int((label_sem[no_date] == "phishing").sum()),
+                "total": int(no_date.sum()),
+                "pct_phishing": np.nan,
+            }
+        )
+        legit_all = int((label_sem == "legitimate").sum())
+        phish_all = int((label_sem == "phishing").sum())
+        rows.append(
+            {
+                "year": "Total",
+                "legitimate": legit_all,
+                "phishing": phish_all,
+                "total": n_total,
+                "pct_phishing": round(100.0 * phish_all / n_total, 1) if n_total else np.nan,
+            }
+        )
+        t2 = pd.DataFrame(rows).set_index("year")
+        save_table(t2, tables_dir, "paper_table2_annual_distribution.csv")
+    else:
+        print("[WARN] Column 'Label' not found; skipping article Table 2.")
+
+    # ---------------- Table 3 ----------------
+    t3_rows = []
+    for principle in PRINCIPLES:
+        col = resolve_principle_column(df, principle)
+        if col is None:
+            print(f"[WARN] Consensus column for '{principle}' not found; skipping in Table 3.")
+            continue
+        s = pd.to_numeric(df[col], errors="coerce")
+        n_pos = int((s == 1).sum())
+        t3_rows.append(
+            {
+                "principle": PRINCIPLE_DISPLAY_NAMES.get(principle, principle),
+                "column": col,
+                "n_positive": n_pos,
+                "pct_of_dataset": round(100.0 * n_pos / n_total, 2) if n_total else np.nan,
+                "n_missing": int(s.isna().sum()),
+            }
+        )
+    if t3_rows:
+        save_table(
+            pd.DataFrame(t3_rows).set_index("principle"),
+            tables_dir,
+            "paper_table3_consensus_positive.csv",
+        )
+
+    # ---------------- Table 4 ----------------
+    t4_rows = []
+    for principle in PRINCIPLES:
+        cols = [f"{principle}_{r}" for r in ("A", "B", "C")]
+        if not all(c in df.columns for c in cols):
+            print(f"[WARN] Annotator columns for '{principle}' not found; skipping in Table 4.")
+            continue
+        ratings = np.column_stack(
+            [pd.to_numeric(df[c], errors="coerce").to_numpy(dtype=float) for c in cols]
+        )
+        alpha = krippendorff_alpha_nominal(ratings)
+
+        kappas = {}
+        for (i, a), (j, b) in [((0, "A"), (1, "B")), ((0, "A"), (2, "C")), ((1, "B"), (2, "C"))]:
+            pair = ratings[:, [i, j]]
+            pair = pair[~np.isnan(pair).any(axis=1)]
+            kappas[f"kappa_{a}{b}"] = (
+                float(cohen_kappa_score(pair[:, 0], pair[:, 1])) if len(pair) else np.nan
+            )
+
+        t4_rows.append(
+            {
+                "principle": PRINCIPLE_DISPLAY_NAMES.get(principle, principle),
+                "n_items": int((~np.isnan(ratings)).all(axis=1).sum()),
+                "krippendorff_alpha": round(alpha, 3),
+                "kappa_AB": round(kappas["kappa_AB"], 3),
+                "kappa_AC": round(kappas["kappa_AC"], 3),
+                "kappa_BC": round(kappas["kappa_BC"], 3),
+                "kappa_mean": round(float(np.mean(list(kappas.values()))), 3),
+            }
+        )
+    if t4_rows:
+        save_table(
+            pd.DataFrame(t4_rows).set_index("principle"),
+            tables_dir,
+            "paper_table4_interannotator_agreement.csv",
+        )
+
+
 def analyze_pop_justifications(df: pd.DataFrame, tables_dir: Path):
     """
     Analyse the textual justification columns for persuasion principles (justif_*).
@@ -2137,7 +2389,7 @@ def analyze_univariate_columns(df: pd.DataFrame, tables_dir: Path):
         n_null = n_total - n_non_null
         pct_null = (n_null / n_total) * 100.0 if n_total > 0 else np.nan
 
-        value_counts = s.value_counts(dropna=False)
+        value_counts = _value_counts_deterministic(s, dropna=False)
         n_unique = int(value_counts.shape[0])
 
         top_value = str(value_counts.index[0]) if n_unique > 0 else ""
@@ -3304,6 +3556,9 @@ def run_analysis(data_path: Path, output_base: Path, dataset_name: str = "SpaPhi
 
     print("[INFO] Analyzing PoP textual justifications (justif_*)...")
     analyze_pop_justifications(df, tables_dir)
+
+    print("[INFO] Computing article Tables 2, 3 and 4...")
+    analyze_paper_tables(df, tables_dir)
 
     # =========================================================================
     # 5. BASELINES, SANITY CHECK, BIAS & TEXT EXAMPLES
