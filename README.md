@@ -2,7 +2,7 @@
 
 This repository provides the companion code for **SpaPhish**, a Spanish-language phishing email dataset distributed through Mendeley Data.
 
-Dataset DOI: `10.17632/hz2d6gz7pc.4`
+Dataset DOI: `10.17632/hz2d6gz7pc.5`
 
 SpaPhish contains **1,395 anonymized emails** collected between **2014 and 2025**:
 
@@ -57,9 +57,9 @@ The code in this repository lets you:
 
 SpaPhish is available on Mendeley Data:
 
-* Reserved DOI: `10.17632/hz2d6gz7pc.4`
-* DOI link: https://doi.org/10.17632/hz2d6gz7pc.4
-* Mendeley Data landing page: https://data.mendeley.com/datasets/hz2d6gz7pc/4
+* Reserved DOI: `10.17632/hz2d6gz7pc.5`
+* DOI link: https://doi.org/10.17632/hz2d6gz7pc.5
+* Mendeley Data landing page: https://data.mendeley.com/datasets/hz2d6gz7pc/5
 
 The reserved DOI identifies the SpaPhish Mendeley Data release. This repository processes raw `.eml` messages into a comparable structured dataset, or analyzes an existing structured CSV.
 
